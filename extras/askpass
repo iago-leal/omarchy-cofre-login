@@ -1,10 +1,12 @@
 #!/bin/sh
 # Helper do SUDO_ASKPASS: mostra um diálogo de senha e escreve a senha no stdout,
-# que vai direto para o sudo. Nada passa pelo Claude Code.
+# que vai direto para o sudo. Nada passa pelo agente.
 # 1º: janela do cofre-login no shell do Omarchy (mostra a sessão e o comando).
 #    Saída 0 = senha no stdout; 1 = você cancelou; 2 = daemon fora do ar, cai no pinentry.
-if command -v cofre-login >/dev/null 2>&1 || [ -x "$HOME/.local/bin/cofre-login" ]; then
-  "$HOME/.local/bin/cofre-login" sudo-askpass
+COFRE="$(dirname "$(readlink -f "$0")")/../bin/cofre-login"
+[ -x "$COFRE" ] || COFRE="$HOME/.local/bin/cofre-login"
+if [ -x "$COFRE" ]; then
+  "$COFRE" sudo-askpass
   case $? in 0) exit 0 ;; 1) exit 1 ;; esac
 fi
 esc() { printf '%s' "$1" | sed 's/%/%25/g' | tr '\n' ' '; }
@@ -15,8 +17,8 @@ for p in pinentry-qt pinentry-gnome3 pinentry-gtk pinentry; do
     && PIN=$p && break
 done
 [ -n "$PIN" ] || exit 1
-DESC=$(esc "Um comando do Claude Code precisa de sudo. ${1:-Senha:}")
-printf 'OPTION ttyname=/dev/null\nSETTITLE sudo — Claude Code\nSETDESC %s\nSETPROMPT Senha:\nGETPIN\nBYE\n' "$DESC" \
+DESC=$(esc "Um comando precisa de sudo. ${1:-Senha:}")
+printf 'OPTION ttyname=/dev/null\nSETTITLE sudo\nSETDESC %s\nSETPROMPT Senha:\nGETPIN\nBYE\n' "$DESC" \
   | "$PIN" 2>/dev/null \
   | sed -n 's/^D //p' \
   | sed 's/%0A/\n/g; s/%0D/\r/g; s/%25/%/g' \

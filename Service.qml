@@ -7,7 +7,7 @@ import qs.Commons as Commons
 import qs.Ui
 
 // Janela do cofre-login: cartão com borda sobre fundo escurecido, nas cores do polkit. O daemon
-// (~/.local/bin/cofre-login) a abre por IPC com um pedido em JSON:
+// (bin/cofre-login, nesta pasta) a abre por IPC com um pedido em JSON:
 //   { id, nonce, modo: "senha-mestra" | "confirmar" | "novo-login" | "escolher", host, para, sessao, opcoes }
 // e a resposta volta pelo stdin de `cofre-login responder`, nunca por argv.
 // O nonce só existe aqui e no daemon: sem ele, ninguém responde por você.
@@ -226,7 +226,7 @@ Item {
   Process {
     id: responder
     property string carga: ""
-    command: [Quickshell.env("HOME") + "/.local/bin/cofre-login", "responder"]
+    command: [decodeURIComponent(Qt.resolvedUrl("bin/cofre-login").toString().replace(/^file:\/\//, "")), "responder"]
     onStarted: {
       write(carga)
       carga = ""

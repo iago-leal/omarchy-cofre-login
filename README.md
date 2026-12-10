@@ -9,7 +9,7 @@ and for which site. You confirm (and unlock Bitwarden if needed); the credential
 straight from a local daemon into the page through a one-time code. The agent only gets
 a status like `filled: username, password`.
 
-![](docs/screenshot.png)
+![](preview.png)
 
 ## How it works
 
@@ -29,18 +29,33 @@ a status like `filled: username, password`.
 
 ## Install
 
+Requires the [Bitwarden CLI](https://bitwarden.com/help/cli/) (`bw`, logged in once with `bw login`) and Python 3.
+
 ```bash
-omarchy plugin add https://github.com/<you>/omarchy-cofre-login --enable
-P=~/.config/omarchy/plugins/iagoleal.cofre-login
-ln -sf "$P/bin/cofre-login" ~/.local/bin/cofre-login
-cp "$P/systemd/cofre-login.service" ~/.config/systemd/user/
-systemctl --user enable --now cofre-login
-omarchy-restart-shell
-# optional: sudo in the same dialog
-echo 'export SUDO_ASKPASS="$HOME/.config/omarchy/plugins/iagoleal.cofre-login/extras/askpass"' >> ~/.bashrc
+omarchy plugin add https://github.com/iago-leal/omarchy-cofre-login --enable
+~/.config/omarchy/plugins/iagoleal.cofre-login/bin/cofre-login instalar
 ```
 
-Requires the [Bitwarden CLI](https://bitwarden.com/help/cli/) (`bw login` once).
+`instalar` links `~/.local/bin/cofre-login` to the plugin and enables the user service
+`cofre-login.service`. It changes nothing else.
+
+Optional — answer `sudo -A` prompts in the same dialog (add to your shell rc yourself):
+
+```bash
+export SUDO_ASKPASS="$HOME/.config/omarchy/plugins/iagoleal.cofre-login/extras/askpass"
+```
+
+If the daemon is down, the askpass falls back to `pinentry`.
+
+## Remove
+
+```bash
+cofre-login travar          # lock Bitwarden now
+cofre-login desinstalar     # stop and remove the service and the ~/.local/bin link
+omarchy plugin remove iagoleal.cofre-login
+```
+
+Then drop the `SUDO_ASKPASS` line if you added it. Logins saved through the dialog stay in your Bitwarden vault.
 
 ## Usage (for agents)
 

@@ -13,6 +13,8 @@
   cofre-login travar                  esquece a sessão do Bitwarden e trava o cofre (bw lock)
   cofre-login sudo-askpass            uso pelo SUDO_ASKPASS: pede a senha do sudo na janela do sistema
                                       (saída 2 = daemon fora do ar, o askpass cai no pinentry)
+  cofre-login instalar                liga o daemon: atalho em ~/.local/bin, serviço systemd do usuário
+  cofre-login desinstalar             desliga o daemon e remove o atalho e o serviço
   cofre-login servir                  roda o daemon (feito pelo serviço systemd cofre-login.service)
   cofre-login responder               uso interno do plugin iagoleal.cofre-login (lê JSON do stdin)
 
@@ -829,9 +831,44 @@ TRECHO = r"""(() => {
 })()"""
 
 
+def instalar(remover=False):
+    """Instala ou remove o daemon. Só mexe no que é nosso: o atalho em ~/.local/bin (se
+    apontar para cá) e ~/.config/systemd/user/cofre-login.service."""
+    aqui = os.path.realpath(__file__)
+    raiz = os.path.dirname(os.path.dirname(aqui))
+    atalho = os.path.expanduser("~/.local/bin/cofre-login")
+    unidade = os.path.expanduser("~/.config/systemd/user/cofre-login.service")
+    sc = lambda *a: subprocess.run(["systemctl", "--user", *a], check=False)
+    if remover:
+        sc("disable", "--now", "cofre-login.service")
+        if os.path.exists(unidade):
+            os.remove(unidade)
+        sc("daemon-reload")
+        if os.path.islink(atalho) and os.path.realpath(atalho) == aqui:
+            os.remove(atalho)
+        print("cofre-login desinstalado. Para tirar o plugin: omarchy plugin remove iagoleal.cofre-login")
+        return
+    if os.path.lexists(atalho) and os.path.realpath(atalho) != aqui:
+        sys.exit(f"cofre-login: {atalho} já existe e não é deste plugin; remova-o antes")
+    os.makedirs(os.path.dirname(atalho), exist_ok=True)
+    os.makedirs(os.path.dirname(unidade), exist_ok=True)
+    if not os.path.lexists(atalho):
+        os.symlink(aqui, atalho)
+    shutil.copyfile(os.path.join(raiz, "systemd", "cofre-login.service"), unidade)
+    sc("daemon-reload")
+    sc("enable", "--now", "cofre-login.service")
+    sc("restart", "cofre-login.service")
+    if not shutil.which("bw") and not os.path.exists(os.path.expanduser("~/.local/bin/bw")):
+        print("aviso: Bitwarden CLI (bw) não encontrado; instale-o e rode `bw login`")
+    print("cofre-login instalado. Opcional, sudo na mesma janela:")
+    print(f'  export SUDO_ASKPASS="{os.path.join(raiz, "extras", "askpass")}"   # no seu ~/.bashrc')
+
+
 def main():
     args = sys.argv[1:]
     cmd = args[0] if args else ""
+    if cmd in ("instalar", "desinstalar") and len(args) == 1:
+        return instalar(remover=cmd == "desinstalar")
     if cmd == "servir":
         return servir()
     if cmd == "pedir" and len(args) in (2, 4) and (len(args) == 2 or args[2] == "--para"):
