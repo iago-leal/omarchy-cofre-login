@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "id": "iagoleal.cofre-login",
+  "name": "Cofre de logins",
+  "version": "1.0.0",
+  "author": "iagoleal",
+  "description": "Janela no estilo do polkit que pede a senha mestra do Bitwarden e confirma cada preenchimento de login feito pelo cofre-login.",
+  "kinds": [
+    "service"
+  ],
+  "entryPoints": {
+    "service": "Service.qml"
+  }
+}

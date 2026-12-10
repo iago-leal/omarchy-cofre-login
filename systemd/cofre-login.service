@@ -1,0 +1,14 @@
+[Unit]
+Description=cofre-login: preenche logins do Bitwarden em sites sem expor segredos ao agente
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=%h/.local/bin/cofre-login servir
+Restart=on-failure
+# Sem core dumps nem swap de segredos em disco.
+LimitCORE=0
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=graphical-session.target

@@ -1,0 +1,897 @@
+#!/usr/bin/env python3
+"""cofre-login — preenche logins em sites a partir do Bitwarden sem que o agente veja segredos.
+
+  cofre-login pedir <url-da-página> [--para <site>]
+                                      pede um preenchimento; imprime o trecho de JS (sem segredos)
+                                      para rodar na página pelo javascript_tool do Claude in Chrome.
+                                      --para: o site que levou a este login (SSO: a URL é a do Google,
+                                      --para github.com), só para a janela mostrar o contexto
+  cofre-login escolher <url> [--para <site>] <opção>...
+                                      mostra na janela as contas que a página oferece (ex.: «Escolha
+                                      uma conta» do Google) e imprime a escolhida; não usa o cofre
+  cofre-login estado                  diz se o cofre está aberto e quantos códigos estão ativos
+  cofre-login travar                  esquece a sessão do Bitwarden e trava o cofre (bw lock)
+  cofre-login sudo-askpass            uso pelo SUDO_ASKPASS: pede a senha do sudo na janela do sistema
+                                      (saída 2 = daemon fora do ar, o askpass cai no pinentry)
+  cofre-login servir                  roda o daemon (feito pelo serviço systemd cofre-login.service)
+  cofre-login responder               uso interno do plugin iagoleal.cofre-login (lê JSON do stdin)
+
+Desenho: o daemon guarda a sessão do bw só na memória. Cada pedido passa por uma janela do
+Omarchy (senha mestra, confirmação ou login novo) e, com o sim do usuário, vira um código de uso
+único, de vida curta e preso à origem da página. O trecho de JS abre uma pop-up em
+http://127.0.0.1:<porta>/v1/janela, que entrega as credenciais por postMessage só àquela origem
+(navegação não esbarra na CSP da página nem no aviso de rede local do Brave/Chrome); o trecho
+preenche os campos, volta na hora e deixa só um texto de status em window.__cofreLogin.
+O POST /v1/credenciais (fetch com CORS e preflight de Private Network Access) segue disponível
+para páginas sem CSP restritiva, mas o trecho padrão não o usa.
+Nada aqui imprime ou registra usuário, senha, TOTP, senha mestra ou sessão.
+"""
+import base64
+import http.server
+import json
+import os
+import queue
+import re
+import secrets
+import shutil
+import socket
+import socketserver
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+PORTA = int(os.environ.get("COFRE_LOGIN_PORTA", "47321"))
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+SOCK = os.path.join(RUNTIME, "cofre-login.sock")
+BW = os.path.expanduser(os.environ.get("COFRE_LOGIN_BW") or shutil.which("bw") or "~/.local/bin/bw")
+ALVO_IPC = "iagoleal.cofre-login"
+VIDA_CODIGO = 60          # segundos que um código vale
+OCIOSO = 30 * 60          # sessão do bw esquecida depois disso sem uso
+GRACA = 120               # um sim vale para a mesma origem por esse tempo (logins em várias etapas)
+ESPERA_UI = 180           # quanto tempo a janela espera resposta
+TENTATIVAS_SENHA = 3
+
+# Sufixos de dois níveis comuns, para achar o domínio-base (kaggle.com, gov.br, bbc.co.uk).
+SUFIXOS_2 = {
+    "com.br", "net.br", "org.br", "gov.br", "edu.br", "app.br", "dev.br", "art.br", "blog.br",
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "co.nz",
+    "com.ar", "com.mx", "com.pt", "co.in", "com.cn", "github.io", "gitlab.io", "pages.dev",
+    "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com",
+}
+
+
+def log(msg):
+    # Só eventos, nunca valores. O journal do systemd guarda isto.
+    print(msg, file=sys.stderr, flush=True)
+
+
+# ---------------------------------------------------------------- origens e domínios
+
+def origem_de(url):
+    p = urllib.parse.urlsplit(url.strip())
+    if p.scheme not in ("https", "http") or not p.hostname:
+        raise ValueError("URL inválida: precisa ser http(s)://host/...")
+    host = p.hostname.lower().rstrip(".")
+    if not re.fullmatch(r"[a-z0-9.-]+", host):
+        raise ValueError("host com caracteres inesperados")
+    if p.scheme == "http" and host not in ("localhost", "127.0.0.1"):
+        raise ValueError("só preencho em páginas https")
+    padrao = 443 if p.scheme == "https" else 80
+    porta = f":{p.port}" if p.port and p.port != padrao else ""
+    return f"{p.scheme}://{host}{porta}", host
+
+
+def dominio_base(host):
+    partes = host.split(".")
+    if len(partes) >= 3 and ".".join(partes[-2:]) in SUFIXOS_2:
+        return ".".join(partes[-3:])
+    return ".".join(partes[-2:])
+
+
+def uri_bate(host_pagina, uri):
+    uri = (uri or "").strip()
+    if not uri:
+        return False
+    if "://" not in uri:
+        uri = "https://" + uri
+    try:
+        h = (urllib.parse.urlsplit(uri).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not h:
+        return False
+    return h == host_pagina or dominio_base(h) == dominio_base(host_pagina)
+
+
+# ---------------------------------------------------------------- estado do daemon
+
+class Cofre:
+    def __init__(self):
+        self.trava = threading.RLock()
+        self.trava_ui = threading.Lock()      # uma janela por vez
+        self.sessao = None
+        self.ultimo_uso = 0.0
+        self.codigos = {}                     # codigo -> dict(origem, host, cred, expira)
+        self.pendentes = {}                   # id -> dict(nonce, fila)
+        self.autorizado = {}                  # origem -> dict(item, expira)
+        self.erros_http = []
+        self.local = threading.local()        # sessão de quem pediu, por thread do socket
+
+    # ---------- bw
+
+    def _env(self, extra=None):
+        env = dict(os.environ)
+        env.pop("BW_SESSION", None)
+        env["BW_NOINTERACTION"] = "true"
+        env["NODE_NO_WARNINGS"] = "1"
+        if extra:
+            env.update(extra)
+        return env
+
+    def bw(self, *args, entrada=None, timeout=60):
+        with self.trava:
+            sessao = self.sessao
+        if not sessao:
+            raise PermissionError("travado")
+        r = subprocess.run([BW, *args], input=entrada, capture_output=True, text=True,
+                           env=self._env({"BW_SESSION": sessao}), timeout=timeout)
+        if r.returncode != 0:
+            if "locked" in r.stderr.lower() or "session" in r.stderr.lower():
+                with self.trava:
+                    self.sessao = None
+                raise PermissionError("travado")
+            raise RuntimeError(f"bw {args[0]} falhou (código {r.returncode})")
+        with self.trava:
+            self.ultimo_uso = time.time()
+        return r.stdout
+
+    def status_bw(self):
+        r = subprocess.run([BW, "status"], capture_output=True, text=True, env=self._env(), timeout=30)
+        try:
+            return json.loads(r.stdout).get("status", "?")
+        except ValueError:
+            return "?"
+
+    def destravar(self, senha):
+        r = subprocess.run([BW, "unlock", "--passwordenv", "COFRE_LOGIN_SENHA_MESTRA", "--raw"],
+                           capture_output=True, text=True, timeout=60,
+                           env=self._env({"COFRE_LOGIN_SENHA_MESTRA": senha}))
+        sessao = r.stdout.strip()
+        if r.returncode != 0 or not sessao or " " in sessao:
+            return False
+        with self.trava:
+            self.sessao = sessao
+            self.ultimo_uso = time.time()
+        threading.Thread(target=self._sync, daemon=True).start()
+        return True
+
+    def _sync(self):
+        try:
+            self.bw("sync", timeout=120)
+            log("cofre sincronizado")
+        except Exception as e:  # noqa: BLE001
+            log(f"sync falhou: {type(e).__name__}")
+
+    def travar(self, motivo):
+        with self.trava:
+            tinha = self.sessao is not None
+            self.sessao = None
+            self.codigos.clear()
+            self.autorizado.clear()
+        subprocess.run([BW, "lock"], capture_output=True, env=self._env(), timeout=30)
+        if tinha:
+            log(f"cofre travado ({motivo})")
+
+    # ---------- janela do Omarchy
+
+    def _ipc(self, funcao, arg):
+        try:
+            subprocess.run(["omarchy-shell", ALVO_IPC, funcao, arg], capture_output=True, timeout=10)
+        except Exception as e:  # noqa: BLE001
+            log(f"IPC {funcao} falhou: {type(e).__name__}")
+
+    def abrir_janela(self, modo, dados):
+        pid = secrets.token_hex(8)
+        nonce = secrets.token_urlsafe(24)
+        fila = queue.Queue()
+        with self.trava:
+            self.pendentes[pid] = {"nonce": nonce, "fila": fila}
+        pedido = dict(dados, id=pid, nonce=nonce, modo=modo, sessao=getattr(self.local, "sessao", ""))
+        # JSON só com ASCII: sem os separadores \x1e/\x1f que o omarchy-shell usa.
+        self._ipc("perguntar", json.dumps(pedido, ensure_ascii=True))
+        return pid, fila
+
+    def esperar(self, pid, fila):
+        # Espera a resposta, mas desiste (e fecha a janela) se quem pediu morreu:
+        # um sudo interrompido ou um comando cancelado não deixam janela órfã na tela.
+        cliente = getattr(self.local, "pid", 0)
+        fim = time.time() + ESPERA_UI
+        while time.time() < fim:
+            try:
+                return fila.get(timeout=1)
+            except queue.Empty:
+                if cliente and not os.path.exists(f"/proc/{cliente}"):
+                    break
+        self._ipc("fechar", pid)
+        return {"acao": "tempo"}
+
+    def fechar_janela(self, pid):
+        with self.trava:
+            self.pendentes.pop(pid, None)
+        self._ipc("fechar", pid)
+
+    def responder(self, msg):
+        pid = str(msg.get("id", ""))
+        with self.trava:
+            p = self.pendentes.get(pid)
+        if not p or not secrets.compare_digest(str(msg.get("nonce", "")), p["nonce"]):
+            return False
+        p["fila"].put(msg.get("resposta") or {"acao": "cancelar"})
+        return True
+
+    # ---------- fluxo de um pedido
+
+    def garantir_destravado(self, host, para=""):
+        with self.trava:
+            if self.sessao:
+                return
+        st = self.status_bw()
+        if st == "unauthenticated":
+            raise RuntimeError("o bw não tem conta logada; rode `bw login` antes")
+        pid, fila = self.abrir_janela("senha-mestra", {"host": host, "para": para})
+        try:
+            for _ in range(TENTATIVAS_SENHA):
+                r = self.esperar(pid, fila)
+                if r.get("acao") != "ok" or not r.get("senha"):
+                    raise RuntimeError("desbloqueio cancelado pelo usuário")
+                if self.destravar(r["senha"]):
+                    log("cofre destravado")
+                    return
+                self._ipc("errada", pid)
+            raise RuntimeError("senha mestra errada demais; tente de novo mais tarde")
+        finally:
+            self.fechar_janela(pid)
+
+    def itens_para(self, url, host):
+        itens = json.loads(self.bw("list", "items", "--url", url) or "[]")
+        bons = []
+        for it in itens:
+            if it.get("type") != 1:
+                continue
+            login = it.get("login") or {}
+            uris = [u.get("uri") for u in (login.get("uris") or [])]
+            if not any(uri_bate(host, u) for u in uris):
+                continue
+            if not (login.get("username") or login.get("password")):
+                continue
+            bons.append(it)
+        return bons
+
+    @staticmethod
+    def limpar_para(para, host):
+        para = (para or "").strip().lower()
+        if para and (not re.fullmatch(r"[a-z0-9.-]{1,253}", para) or para == host):
+            return ""
+        return para
+
+    def escolher(self, url, para, opcoes):
+        """Lista de contas da página (ex.: «Escolha uma conta» do Google) para a pessoa escolher
+        na janela do sistema. Não toca no Bitwarden; devolve o índice escolhido."""
+        _, host = origem_de(url)
+        para = self.limpar_para(para, host)
+        limpas = [re.sub(r"\s+", " ", str(o)).strip()[:120] for o in opcoes]
+        limpas = [o for o in limpas if o][:9]
+        if not limpas:
+            raise ValueError("nenhuma opção para escolher")
+        with self.trava_ui:
+            pid, fila = self.abrir_janela("escolher", {"host": host, "para": para,
+                                          "opcoes": [{"usuario": o, "nome": ""} for o in limpas]})
+            try:
+                r = self.esperar(pid, fila)
+            finally:
+                self.fechar_janela(pid)
+        if r.get("acao") != "ok":
+            raise RuntimeError("escolha cancelada pelo usuário")
+        k = r.get("opcao", 0)
+        if not isinstance(k, int) or not 0 <= k < len(limpas):
+            raise RuntimeError("resposta inválida da janela")
+        return k, limpas[k]
+
+    def senha_sudo(self, comando):
+        """Pede a senha do sudo na janela do sistema; devolve-a ao askpass, que a entrega
+        ao sudo pelo stdout. Não fica guardada nem registrada."""
+        with self.trava_ui:
+            pid, fila = self.abrir_janela("sudo", {"host": "sudo", "comando": comando})
+            try:
+                r = self.esperar(pid, fila)
+            finally:
+                self.fechar_janela(pid)
+        if r.get("acao") != "ok" or not r.get("senha"):
+            raise RuntimeError("senha do sudo cancelada")
+        log("senha do sudo entregue ao askpass")
+        return r["senha"]
+
+    def pedir(self, url, para=""):
+        origem, host = origem_de(url)
+        para = self.limpar_para(para, host)
+        with self.trava_ui:
+            self.garantir_destravado(host, para)
+            try:
+                itens = self.itens_para(url, host)
+            except PermissionError:
+                self.garantir_destravado(host, para)
+                itens = self.itens_para(url, host)
+
+            agora = time.time()
+            with self.trava:
+                aut = self.autorizado.get(origem)
+            escolhido = None
+            if aut and aut["expira"] > agora:
+                escolhido = next((i for i in itens if i["id"] == aut["item"]), None)
+
+            if escolhido is None and itens:
+                opcoes = [{"usuario": (i.get("login") or {}).get("username") or "",
+                           "nome": i.get("name") or ""} for i in itens[:9]]
+                pid, fila = self.abrir_janela("confirmar", {"host": host, "para": para, "opcoes": opcoes})
+                try:
+                    r = self.esperar(pid, fila)
+                finally:
+                    self.fechar_janela(pid)
+                if r.get("acao") != "ok":
+                    raise RuntimeError("preenchimento recusado pelo usuário")
+                k = r.get("opcao", 0)
+                if not isinstance(k, int) or not 0 <= k < len(opcoes):
+                    raise RuntimeError("resposta inválida da janela")
+                escolhido = itens[k]
+
+            if escolhido is not None:
+                login = escolhido.get("login") or {}
+                cred = {"usuario": login.get("username") or "", "senha": login.get("password") or "",
+                        "totp_item": escolhido["id"] if login.get("totp") else None, "totp": None}
+                with self.trava:
+                    self.autorizado[origem] = {"item": escolhido["id"], "expira": agora + GRACA}
+            else:
+                cred = self.login_novo(origem, host, para)
+
+        codigo = secrets.token_urlsafe(32)
+        with self.trava:
+            self.codigos[codigo] = {"origem": origem, "host": host, "cred": cred,
+                                    "expira": time.time() + VIDA_CODIGO}
+        log(f"código emitido para {origem}")
+        return codigo, origem
+
+    def login_novo(self, origem, host, para=""):
+        pid, fila = self.abrir_janela("novo-login", {"host": host, "para": para})
+        try:
+            r = self.esperar(pid, fila)
+        finally:
+            self.fechar_janela(pid)
+        if r.get("acao") != "ok" or not r.get("usuario") or not r.get("senha"):
+            raise RuntimeError("login novo cancelado pelo usuário")
+        cred = {"usuario": r["usuario"], "senha": r["senha"], "totp_item": None,
+                "totp": (r.get("codigo") or "").replace(" ", "") or None}
+        item = {"organizationId": None, "collectionIds": None, "folderId": None, "type": 1,
+                "name": host, "notes": None, "favorite": False, "fields": [], "reprompt": 0,
+                "login": {"uris": [{"match": None, "uri": origem}], "username": cred["usuario"],
+                          "password": cred["senha"], "totp": None}}
+        try:
+            enc = base64.b64encode(json.dumps(item).encode()).decode()
+            self.bw("create", "item", entrada=enc)
+            log(f"item novo salvo no Bitwarden para {host}")
+        except Exception as e:  # noqa: BLE001
+            log(f"não consegui salvar o item novo de {host}: {type(e).__name__}")
+        return cred
+
+    # ---------- resgate pelo HTTP
+
+    def resgatar(self, codigo, origem):
+        with self.trava:
+            c = self.codigos.pop(codigo, None)      # queima na primeira tentativa, valendo ou não
+        if not c or c["expira"] < time.time() or c["origem"] != origem:
+            return None
+        cred = c["cred"]
+        totp = cred.get("totp")
+        if cred.get("totp_item"):
+            try:
+                totp = self.bw("get", "totp", cred["totp_item"]).strip() or None
+            except Exception as e:  # noqa: BLE001
+                log(f"TOTP indisponível: {type(e).__name__}")
+        log(f"credenciais entregues a {origem}")
+        return {"usuario": cred.get("usuario") or "", "senha": cred.get("senha") or "", "totp": totp}
+
+    def origem_ativa(self, origem):
+        agora = time.time()
+        with self.trava:
+            return any(c["origem"] == origem and c["expira"] >= agora for c in self.codigos.values())
+
+    def vigia(self):
+        while True:
+            time.sleep(30)
+            agora = time.time()
+            with self.trava:
+                for k in [k for k, c in self.codigos.items() if c["expira"] < agora]:
+                    del self.codigos[k]
+                for k in [k for k, a in self.autorizado.items() if a["expira"] < agora]:
+                    del self.autorizado[k]
+                ocioso = self.sessao and agora - self.ultimo_uso > OCIOSO
+            if ocioso:
+                self.travar("inatividade")
+
+
+COFRE = Cofre()
+
+
+# ---------------------------------------------------------------- HTTP só em 127.0.0.1
+
+class Http(http.server.BaseHTTPRequestHandler):
+    server_version = "cofre-login"
+    sys_version = ""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):  # sem log padrão: nada de corpo, nada de código
+        pass
+
+    def _host_ok(self):
+        return self.headers.get("Host", "") in (f"127.0.0.1:{PORTA}", f"localhost:{PORTA}")
+
+    def _responder(self, status, corpo=None, origem=None):
+        dados = b"" if corpo is None else json.dumps(corpo).encode()
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Vary", "Origin")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if origem:
+            self.send_header("Access-Control-Allow-Origin", origem)
+        if corpo is not None:
+            self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(dados)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        if dados:
+            self.wfile.write(dados)
+
+    def _freio(self):
+        agora = time.time()
+        COFRE.erros_http = [t for t in COFRE.erros_http if agora - t < 60] + [agora]
+        if len(COFRE.erros_http) > 20:
+            time.sleep(2)
+
+    def do_OPTIONS(self):
+        origem = self.headers.get("Origin", "")
+        if not self._host_ok() or self.path != "/v1/credenciais" or not COFRE.origem_ativa(origem):
+            self._freio()
+            return self._responder(403)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", origem)
+        self.send_header("Access-Control-Allow-Methods", "POST")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Access-Control-Max-Age", "0")
+        # Private Network Access / Local Network Access: página pública falando com loopback.
+        if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
+        if self.headers.get("Access-Control-Request-Local-Network", "").lower() == "true":
+            self.send_header("Access-Control-Allow-Local-Network", "true")
+        self.send_header("Vary", "Origin")
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
+    def do_POST(self):
+        origem = self.headers.get("Origin", "")
+        tipo = self.headers.get("Content-Type", "").split(";")[0].strip().lower()
+        try:
+            tam = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            tam = -1
+        if (not self._host_ok() or self.path != "/v1/credenciais" or not origem
+                or tipo != "application/json" or not 0 < tam <= 1024):
+            self._freio()
+            return self._responder(403)
+        try:
+            codigo = json.loads(self.rfile.read(tam)).get("codigo")
+        except (ValueError, AttributeError):
+            codigo = None
+        cred = COFRE.resgatar(codigo, origem) if isinstance(codigo, str) else None
+        if cred is None:
+            self._freio()
+            log(f"pedido recusado de {origem[:80]}")
+            return self._responder(403, {"erro": "código inválido, vencido ou de outra origem"},
+                                   origem if origem.startswith("https://") else None)
+        self._responder(200, cred, origem)
+
+    def do_GET(self):
+        # Caminho para páginas cuja CSP barra fetch a 127.0.0.1: o trecho abre esta URL numa
+        # pop-up, que entrega as credenciais por postMessage só à origem presa ao código
+        # (quem garante o destino é o navegador) e se fecha.
+        url = urllib.parse.urlsplit(self.path)
+        if not self._host_ok() or url.path != "/v1/janela":
+            return self._negar()
+        if self.headers.get("Sec-Fetch-Dest", "document") != "document":
+            return self._negar()
+        codigo = (urllib.parse.parse_qs(url.query).get("c") or [""])[0]
+        with COFRE.trava:
+            c = COFRE.codigos.get(codigo)
+        ref = self.headers.get("Referer", "")
+        origem = c["origem"] if c else ""
+        if c and ref:
+            try:
+                ref_origem, _ = origem_de(ref)
+            except ValueError:
+                ref_origem = ""
+            if ref_origem != origem:
+                origem = ""
+        cred = COFRE.resgatar(codigo, origem) if origem else None
+        if cred is None:
+            with COFRE.trava:
+                COFRE.codigos.pop(codigo, None)
+            self._freio()
+            log("pedido de janela recusado")
+            return self._negar()
+        nonce = secrets.token_urlsafe(16)
+        dados = json.dumps({"cofreLogin": cred}).replace("<", "\\u003c")
+        alvo = json.dumps(origem)
+        html = (f"<!doctype html><meta charset=utf-8><title>cofre-login</title>"
+                f"<script nonce={nonce}>try{{window.opener&&window.opener.postMessage({dados},{alvo})}}"
+                f"finally{{window.close()}}</script>").encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Security-Policy", f"default-src 'none'; script-src 'nonce-{nonce}'")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Content-Length", str(len(html)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(html)
+
+    def _negar(self):
+        self._freio()
+        self._responder(404)
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = _negar
+
+
+class HttpServidor(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+# ---------------------------------------------------------------- socket de controle
+
+def credenciais_do_par(conn):
+    pid, uid, _gid = struct.unpack("3i", conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return pid, uid
+
+
+def veio_do_shell(pid):
+    """O responder tem de ser filho (ou neto) do quickshell do Omarchy."""
+    for _ in range(4):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                campos = dict(l.split(":\t", 1) for l in f.read().splitlines() if ":\t" in l)
+        except OSError:
+            return False
+        pid = int(campos.get("PPid", "0").strip())
+        if pid <= 1:
+            return False
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                if f.read().strip() in ("quickshell", "qs"):
+                    return True
+        except OSError:
+            return False
+    return False
+
+
+AGENTES = {"claude": "Claude", "codex": "Codex", "opencode": "OpenCode", "cursor-agent": "Cursor",
+           "gemini": "Gemini", "copilot": "Copilot", "agy": "Antigravity", "pi": "Pi"}
+
+
+def _cgroup(pid):
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def quem_pediu(pid):
+    """Sessão que pediu. Primeiro pela cadeia de pais; se o processo perdeu o pai (rodou em
+    segundo plano), pelo cgroup: cada janela de terminal tem o seu, e o processo continua nele."""
+    r = _quem_pediu(pid)
+    if r != "terminal":
+        return r
+    cg = _cgroup(pid)
+    if not cg:
+        return r
+    nomes = []
+    for d in os.listdir("/proc"):
+        if d.isdigit() and int(d) != pid and _cgroup(int(d)) == cg:
+            try:
+                with open(f"/proc/{d}/comm") as f:
+                    if f.read().strip() in AGENTES:
+                        n = _quem_pediu(int(d))
+                        if n and n not in nomes:
+                            nomes.append(n)
+            except OSError:
+                pass
+    return " ou ".join(nomes[:3]) if nomes else r
+
+
+def _quem_pediu(pid):
+    """Nome da sessão de agente que fez o pedido, para a janela mostrar de onde veio.
+    O pid vem do kernel (SO_PEERCRED); sobe pelos pais até achar um agente conhecido.
+    Para o Claude Code, usa o nome da sessão (~/.claude/sessions/<pid>.json)."""
+    vistos = 0
+    while pid > 1 and vistos < 16:
+        vistos += 1
+        try:
+            with open(f"/proc/{pid}/comm") as f:
+                comm = f.read().strip()
+            with open(f"/proc/{pid}/status") as f:
+                ppid = int(next(l for l in f if l.startswith("PPid:")).split()[1])
+        except (OSError, StopIteration, ValueError):
+            return ""
+        if comm in AGENTES:
+            nome = ""
+            if comm == "claude":
+                try:
+                    with open(os.path.expanduser(f"~/.claude/sessions/{pid}.json")) as f:
+                        nome = str(json.load(f).get("name") or "")
+                except (OSError, ValueError):
+                    pass
+            if not nome:
+                try:
+                    nome = os.path.basename(os.readlink(f"/proc/{pid}/cwd")) or "~"
+                except OSError:
+                    nome = ""
+            nome = re.sub(r"[\x00-\x1f\x7f]+", " ", nome).strip()[:70]
+            return f"{AGENTES[comm]} · {nome}" if nome else AGENTES[comm]
+        pid = ppid
+    return "terminal"
+
+
+OPCOES_SUDO_COM_ARG = {"-u", "-g", "-p", "-C", "-D", "-h", "-r", "-t", "-U", "-T"}
+
+
+def sudo_acima(pid):
+    """Se o processo é filho (ou neto) de um sudo rodando como root, devolve o comando que
+    esse sudo vai rodar; senão None. Impede que qualquer processo abra a janela do sudo
+    só para pescar a senha."""
+    for _ in range(3):
+        try:
+            with open(f"/proc/{pid}/status") as f:
+                campos = dict(l.split(":", 1) for l in f.read().splitlines() if ":" in l)
+            pid = int(campos["PPid"].split()[0])
+            with open(f"/proc/{pid}/status") as f:
+                pai = dict(l.split(":", 1) for l in f.read().splitlines() if ":" in l)
+        except (OSError, KeyError, ValueError):
+            return None
+        if pai.get("Name", "").strip() == "sudo" and pai.get("Uid", "").split()[1:2] == ["0"]:
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+            except OSError:
+                return ""
+            i = 1
+            while i < len(argv) and argv[i].startswith("-"):
+                if argv[i] == "--":
+                    i += 1
+                    break
+                i += 2 if argv[i] in OPCOES_SUDO_COM_ARG else 1
+            cmd = " ".join(argv[i:])
+            return re.sub(r"[\x00-\x1f\x7f]+", " ", cmd).strip()[:160]
+    return None
+
+
+class Controle(socketserver.StreamRequestHandler):
+    def handle(self):
+        pid, uid = credenciais_do_par(self.connection)
+        if uid != os.getuid():
+            return
+        try:
+            msg = json.loads(self.rfile.readline(65536))
+        except ValueError:
+            return
+        cmd = msg.get("cmd")
+        COFRE.local.sessao = quem_pediu(pid) if cmd in ("pedir", "escolher", "sudo") else ""
+        COFRE.local.pid = pid
+        try:
+            if cmd == "pedir":
+                codigo, origem = COFRE.pedir(str(msg.get("url", "")), str(msg.get("para", "")))
+                out = {"ok": True, "codigo": codigo, "origem": origem, "porta": PORTA}
+            elif cmd == "sudo":
+                comando = sudo_acima(pid)
+                if comando is None:
+                    log("pedido de senha do sudo recusado: não veio de um sudo")
+                    out = {"ok": False, "erro": "só atendo pedidos vindos de um sudo"}
+                else:
+                    out = {"ok": True, "senha": COFRE.senha_sudo(comando)}
+            elif cmd == "escolher":
+                opcoes = msg.get("opcoes")
+                k, texto = COFRE.escolher(str(msg.get("url", "")), str(msg.get("para", "")),
+                                          opcoes if isinstance(opcoes, list) else [])
+                out = {"ok": True, "indice": k, "texto": texto}
+            elif cmd == "responder":
+                ok = veio_do_shell(pid) and COFRE.responder(msg)
+                if not ok:
+                    log("resposta de janela recusada (nonce ou processo de origem)")
+                out = {"ok": ok}
+            elif cmd == "estado":
+                with COFRE.trava:
+                    out = {"ok": True, "aberto": COFRE.sessao is not None,
+                           "codigos": len(COFRE.codigos)}
+            elif cmd == "travar":
+                COFRE.travar("pedido")
+                out = {"ok": True}
+            else:
+                out = {"ok": False, "erro": "comando desconhecido"}
+        except (RuntimeError, ValueError) as e:
+            out = {"ok": False, "erro": str(e)}
+        except Exception as e:  # noqa: BLE001
+            log(f"erro interno: {type(e).__name__}")
+            out = {"ok": False, "erro": f"erro interno ({type(e).__name__})"}
+        try:
+            self.wfile.write((json.dumps(out) + "\n").encode())
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+
+class ControleServidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+    daemon_threads = True
+
+
+def servir():
+    os.umask(0o077)
+    if os.path.exists(SOCK):
+        os.unlink(SOCK)
+    ctl = ControleServidor(SOCK, Controle)
+    os.chmod(SOCK, 0o600)
+    web = HttpServidor(("127.0.0.1", PORTA), Http)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    threading.Thread(target=COFRE.vigia, daemon=True).start()
+    log(f"cofre-login ouvindo em 127.0.0.1:{PORTA}")
+    try:
+        ctl.serve_forever()
+    finally:
+        COFRE.travar("daemon encerrado")
+
+
+# ---------------------------------------------------------------- cliente
+
+def falar(msg, timeout=ESPERA_UI * 3 + 30):
+    for tentativa in range(2):
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.settimeout(timeout)
+            s.connect(SOCK)
+            break
+        except OSError:
+            if tentativa:
+                sys.exit("cofre-login: o daemon não está rodando (systemctl --user start cofre-login)")
+            subprocess.run(["systemctl", "--user", "start", "cofre-login.service"], capture_output=True)
+            time.sleep(1.5)
+    with s:
+        s.sendall((json.dumps(msg) + "\n").encode())
+        linha = s.makefile().readline()
+    return json.loads(linha) if linha else {"ok": False, "erro": "sem resposta do daemon"}
+
+
+TRECHO = r"""(() => {
+  const BASE = "http://127.0.0.1:__PORTA__", CODIGO = "__CODIGO__";
+  if (location.origin !== "__ORIGEM__") return "origem da aba (" + location.origin + ") difere do pedido; nada foi pedido ao cofre";
+  const ver = e => { if (!e || e.disabled || e.readOnly) return false; const r = e.getBoundingClientRect(), s = getComputedStyle(e); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
+  const txt = e => [e.name, e.id, e.placeholder, e.getAttribute("aria-label"), e.autocomplete].join(" ");
+  const ins = [...document.querySelectorAll("input")].filter(ver);
+  const senha = ins.find(e => e.type === "password");
+  const ehCod = e => e.autocomplete === "one-time-code" || /otp|totp|2fa|mfa|one.?time|verif|auth.?code|security.?code|token|c[oó]digo/i.test(txt(e));
+  const caixas = ins.filter(e => e.maxLength === 1 && /^(text|tel|number|)$/.test(e.type));
+  const cod = caixas.length >= 6 ? null : ins.find(e => e !== senha && /^(text|tel|number|)$/.test(e.type) && ehCod(e));
+  const texto = ins.filter(e => /^(text|email|tel|)$/.test(e.type) && e !== cod && !caixas.includes(e));
+  let usu = texto.find(e => /username|email/.test(e.autocomplete)) || texto.find(e => e.type === "email") ||
+            texto.find(e => /user|login|e-?mail|account|conta|identifier|usu[aá]rio|cpf/i.test(txt(e)));
+  if (!usu && senha) usu = texto.filter(e => e.compareDocumentPosition(senha) & Node.DOCUMENT_POSITION_FOLLOWING).pop();
+  if (!senha && !usu && !cod && caixas.length < 6) return "nenhum campo de login visível; nada foi pedido ao cofre";
+  const por = (e, v) => { const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value"); e.focus(); d.set.call(e, v); e.dispatchEvent(new Event("input", {bubbles: true})); e.dispatchEvent(new Event("change", {bubbles: true})); };
+  let semGesto = false;
+  const viaJanela = () => new Promise(res => {
+    const w = window.open(BASE + "/v1/janela?c=" + encodeURIComponent(CODIGO), "cofre_login", "popup,width=360,height=120");
+    if (!w) { semGesto = true; return res("sem-gesto"); }
+    const fim = v => { clearTimeout(t); removeEventListener("message", h); try { w.close(); } catch (e) {} res(v); };
+    const h = e => { if (e.origin === BASE && e.data && e.data.cofreLogin) fim(e.data.cofreLogin); };
+    const t = setTimeout(() => fim(null), 10000);
+    addEventListener("message", h);
+  });
+  // Pop-up de 127.0.0.1 em vez de fetch: navegação não esbarra na CSP da página nem no aviso
+  // de "acesso à rede local" do Brave/Chrome. Ela entrega as credenciais por postMessage só a esta origem.
+  // A extensão se perde se a pop-up abrir durante um await longo: o trecho volta na hora e o
+  // resultado (só texto de status, nunca valores) fica em window.__cofreLogin para ler depois.
+  window.__cofreLogin = "aguardando";
+  viaJanela().then(c => { window.__cofreLogin = preencher(c); }, e => { window.__cofreLogin = "erro: " + e.name; });
+  if (semGesto) return "o bloqueador barrou a pop-up: clique no campo de login e rode este mesmo trecho em até 60 s (o código ainda vale)";
+  return "pop-up aberta; leia window.__cofreLogin daqui a 2 s";
+  function preencher(c) {
+  if (c === "sem-gesto") return "o bloqueador barrou a pop-up: clique no campo de login e rode este mesmo trecho em até 60 s (o código ainda vale)";
+  if (!c) return "o cofre recusou ou não respondeu; peça um código novo";
+  const feito = [];
+  if (usu && c.usuario) { por(usu, c.usuario); feito.push("usuário"); }
+  if (senha && c.senha) { por(senha, c.senha); feito.push("senha"); }
+  if (c.totp && cod) { por(cod, c.totp); feito.push("código 2FA"); }
+  else if (c.totp && caixas.length >= 6) { [...c.totp].forEach((d, i) => caixas[i] && por(caixas[i], d)); feito.push("código 2FA"); }
+  else if ((cod || caixas.length >= 6) && !c.totp) feito.push("(o item não tem TOTP)");
+  c = null;
+  if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+  return feito.length ? "preenchido: " + feito.join(", ") : "nada preenchido (campos não reconhecidos)";
+  }
+})()"""
+
+
+def main():
+    args = sys.argv[1:]
+    cmd = args[0] if args else ""
+    if cmd == "servir":
+        return servir()
+    if cmd == "pedir" and len(args) in (2, 4) and (len(args) == 2 or args[2] == "--para"):
+        try:
+            origem_de(args[1])
+        except ValueError as e:
+            sys.exit(f"cofre-login: {e}")
+        para = args[3] if len(args) == 4 else ""
+        if para and "://" in para:
+            try:
+                para = origem_de(para)[1]
+            except ValueError:
+                para = ""
+        r = falar({"cmd": "pedir", "url": args[1], "para": para})
+        if not r.get("ok"):
+            sys.exit(f"cofre-login: {r.get('erro', 'falhou')}")
+        print(TRECHO.replace("__PORTA__", str(r["porta"])).replace("__CODIGO__", r["codigo"])
+              .replace("__ORIGEM__", r["origem"]))
+        return
+    if cmd == "escolher" and len(args) >= 3:
+        resto, para = args[2:], ""
+        if resto[0] == "--para" and len(resto) >= 2:
+            para, resto = resto[1], resto[2:]
+        if not resto:
+            sys.exit("cofre-login: escolher <url> [--para <site>] <opção> [<opção>...]")
+        r = falar({"cmd": "escolher", "url": args[1], "para": para, "opcoes": resto})
+        if not r.get("ok"):
+            sys.exit(f"cofre-login: {r.get('erro', 'falhou')}")
+        print(f"escolhida {r['indice'] + 1}: {r['texto']}")
+        return
+    if cmd == "sudo-askpass":
+        # Chamado pelo SUDO_ASKPASS. A senha vai só para o stdout, que é do sudo.
+        if not os.path.exists(SOCK):
+            sys.exit(2)
+        try:
+            r = falar({"cmd": "sudo"}, timeout=ESPERA_UI + 15)
+        except (Exception, SystemExit):  # noqa: BLE001
+            sys.exit(2)
+        if not r.get("ok"):
+            sys.exit(1 if "cancelada" in r.get("erro", "") else 2)
+        sys.stdout.write(r["senha"] + "\n")
+        return
+    if cmd == "responder":
+        try:
+            msg = json.loads(sys.stdin.read(65536))
+        except ValueError:
+            sys.exit(1)
+        msg["cmd"] = "responder"
+        r = falar(msg, timeout=10)
+        sys.exit(0 if r.get("ok") else 1)
+    if cmd == "estado":
+        r = falar({"cmd": "estado"}, timeout=10)
+        print(f"cofre {'aberto' if r.get('aberto') else 'travado'}; códigos ativos: {r.get('codigos', 0)}")
+        return
+    if cmd == "travar":
+        falar({"cmd": "travar"}, timeout=30)
+        print("cofre travado")
+        return
+    sys.exit(__doc__.split("\n\n")[1])
+
+
+if __name__ == "__main__":
+    main()

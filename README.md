@@ -1,0 +1,65 @@
+# cofre-login — Omarchy plugin
+
+Fill website logins from Bitwarden **without the AI agent ever seeing the password**,
+and answer `sudo` prompts in the same native dialog.
+
+An agent driving your browser (e.g. Claude in Chrome) asks for a login; a polkit-style
+card pops up in the Omarchy shell — not in the browser — showing *which agent session asked*
+and for which site. You confirm (and unlock Bitwarden if needed); the credentials go
+straight from a local daemon into the page through a one-time code. The agent only gets
+a status like `filled: username, password`.
+
+![](docs/screenshot.png)
+
+## How it works
+
+- **`bin/cofre-login servir`** — daemon (Python stdlib only), run by systemd.
+  - Talks to the Bitwarden CLI; the session key lives only in memory and auto-locks after 30 min idle.
+  - HTTP on `127.0.0.1:47321` only, Host-header check (DNS rebinding), Private Network Access preflight.
+  - One-time codes: 60 s, single use, bound to the page origin, which must match the item's URI.
+  - Unix control socket (mode 600, `SO_PEERCRED`); dialog answers are accepted only from the shell process, with a per-dialog nonce.
+- **`Service.qml`** — the dialog (master password, confirm fill, pick an account / 2FA method / SSO
+  account, save a new login, sudo password). Shows the requesting session: walks the process tree
+  to the agent (Claude Code session name, or the agent + working directory).
+- **The JS snippet** that `cofre-login pedir <url>` prints contains no secret. It opens a tiny
+  `127.0.0.1` popup (works on strict-CSP sites like GitHub) which `postMessage`s the credentials
+  to the exact origin and closes itself.
+- **sudo:** `extras/askpass` as `SUDO_ASKPASS` shows the same dialog with the command to be run.
+  The daemon only answers if the asker's parent is a real `sudo` running as root.
+
+## Install
+
+```bash
+omarchy plugin add https://github.com/<you>/omarchy-cofre-login --enable
+P=~/.config/omarchy/plugins/iagoleal.cofre-login
+ln -sf "$P/bin/cofre-login" ~/.local/bin/cofre-login
+cp "$P/systemd/cofre-login.service" ~/.config/systemd/user/
+systemctl --user enable --now cofre-login
+omarchy-restart-shell
+# optional: sudo in the same dialog
+echo 'export SUDO_ASKPASS="$HOME/.config/omarchy/plugins/iagoleal.cofre-login/extras/askpass"' >> ~/.bashrc
+```
+
+Requires the [Bitwarden CLI](https://bitwarden.com/help/cli/) (`bw login` once).
+
+## Usage (for agents)
+
+```
+cofre-login pedir <exact tab URL> [--para <original site>]   # prints the JS snippet
+cofre-login escolher <url> [--para <site>] "<option>" ...     # user picks in the dialog
+cofre-login estado | travar
+```
+
+1. `cofre-login pedir <url>` → the user confirms in the dialog.
+2. Click the username/password/code field (user gesture, so the popup is allowed).
+3. Run the printed snippet unchanged in the page; read `window.__cofreLogin` ~2 s later.
+
+Agents must never read field values (`.value`, accessibility tree) or redeem the code outside the page.
+
+## Limitations
+
+- Linux + Omarchy shell only; Bitwarden only.
+- Strings are in Portuguese and English.
+- A malicious page script on the *same origin* could read filled fields — same as any password manager autofill.
+
+MIT licensed.
