@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """cofre-login — preenche logins em sites a partir do Bitwarden sem que o agente veja segredos.
 
-  cofre-login pedir <url-da-página> [--para <site>]
+  cofre-login pedir <url-da-página> [--para <site>] [--usuario <login>]
                                       pede um preenchimento; imprime o trecho de JS (sem segredos)
                                       para rodar na página pelo javascript_tool do Claude in Chrome.
                                       --para: o site que levou a este login (SSO: a URL é a do Google,
                                       --para github.com), só para a janela mostrar o contexto
+                                      --usuario: põe no topo da janela o item com esse usuário (a
+                                      janela mostra só 9 itens); a confirmação continua obrigatória
   cofre-login escolher <url> [--para <site>] <opção>...
                                       mostra na janela as contas que a página oferece (ex.: «Escolha
                                       uma conta» do Google) e imprime a escolhida; não usa o cofre
@@ -316,9 +318,10 @@ class Cofre:
         log("senha do sudo entregue ao askpass")
         return r["senha"]
 
-    def pedir(self, url, para=""):
+    def pedir(self, url, para="", usuario=""):
         origem, host = origem_de(url)
         para = self.limpar_para(para, host)
+        usuario = usuario.strip().lower()[:254]
         with self.trava_ui:
             self.garantir_destravado(host, para)
             try:
@@ -326,6 +329,8 @@ class Cofre:
             except PermissionError:
                 self.garantir_destravado(host, para)
                 itens = self.itens_para(url, host)
+            if usuario:  # só reordena: a janela ainda mostra e pede confirmação
+                itens.sort(key=lambda i: ((i.get("login") or {}).get("username") or "").strip().lower() != usuario)
 
             agora = time.time()
             with self.trava:
@@ -703,7 +708,8 @@ class Controle(socketserver.StreamRequestHandler):
         COFRE.local.pid = pid
         try:
             if cmd == "pedir":
-                codigo, origem = COFRE.pedir(str(msg.get("url", "")), str(msg.get("para", "")))
+                codigo, origem = COFRE.pedir(str(msg.get("url", "")), str(msg.get("para", "")),
+                                             str(msg.get("usuario", "")))
                 out = {"ok": True, "codigo": codigo, "origem": origem, "porta": PORTA}
             elif cmd == "sudo":
                 comando = sudo_acima(pid)
@@ -871,18 +877,23 @@ def main():
         return instalar(remover=cmd == "desinstalar")
     if cmd == "servir":
         return servir()
-    if cmd == "pedir" and len(args) in (2, 4) and (len(args) == 2 or args[2] == "--para"):
+    if cmd == "pedir" and len(args) >= 2:
+        opts, resto = {}, args[2:]
+        while resto:
+            if len(resto) < 2 or resto[0] not in ("--para", "--usuario") or resto[0] in opts:
+                sys.exit("cofre-login: pedir <url> [--para <site>] [--usuario <login>]")
+            opts[resto[0]], resto = resto[1], resto[2:]
         try:
             origem_de(args[1])
         except ValueError as e:
             sys.exit(f"cofre-login: {e}")
-        para = args[3] if len(args) == 4 else ""
+        para = opts.get("--para", "")
         if para and "://" in para:
             try:
                 para = origem_de(para)[1]
             except ValueError:
                 para = ""
-        r = falar({"cmd": "pedir", "url": args[1], "para": para})
+        r = falar({"cmd": "pedir", "url": args[1], "para": para, "usuario": opts.get("--usuario", "")})
         if not r.get("ok"):
             sys.exit(f"cofre-login: {r.get('erro', 'falhou')}")
         print(TRECHO.replace("__PORTA__", str(r["porta"])).replace("__CODIGO__", r["codigo"])
