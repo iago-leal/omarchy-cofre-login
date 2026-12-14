@@ -6,8 +6,8 @@
                                       para rodar na página pelo javascript_tool do Claude in Chrome.
                                       --para: o site que levou a este login (SSO: a URL é a do Google,
                                       --para github.com), só para a janela mostrar o contexto
-                                      --usuario: põe no topo da janela o item com esse usuário (a
-                                      janela mostra só 9 itens); a confirmação continua obrigatória
+                                      --usuario: põe no topo da janela o item com esse usuário;
+                                      a confirmação continua obrigatória
   cofre-login escolher <url> [--para <site>] <opção>...
                                       mostra na janela as contas que a página oferece (ex.: «Escolha
                                       uma conta» do Google) e imprime a escolhida; não usa o cofre
@@ -56,6 +56,7 @@ VIDA_CODIGO = 60          # segundos que um código vale
 OCIOSO = 30 * 60          # sessão do bw esquecida depois disso sem uso
 GRACA = 120               # um sim vale para a mesma origem por esse tempo (logins em várias etapas)
 ESPERA_UI = 180           # quanto tempo a janela espera resposta
+MAX_OPCOES = 200  # a janela rola; o teto só mantém o pedido dentro do limite de um argumento (128 KB)
 TENTATIVAS_SENHA = 3
 
 # Sufixos de dois níveis comuns, para achar o domínio-base (kaggle.com, gov.br, bbc.co.uk).
@@ -287,7 +288,7 @@ class Cofre:
         _, host = origem_de(url)
         para = self.limpar_para(para, host)
         limpas = [re.sub(r"\s+", " ", str(o)).strip()[:120] for o in opcoes]
-        limpas = [o for o in limpas if o][:9]
+        limpas = [o for o in limpas if o][:MAX_OPCOES]
         if not limpas:
             raise ValueError("nenhuma opção para escolher")
         with self.trava_ui:
@@ -340,8 +341,9 @@ class Cofre:
                 escolhido = next((i for i in itens if i["id"] == aut["item"]), None)
 
             if escolhido is None and itens:
-                opcoes = [{"usuario": (i.get("login") or {}).get("username") or "",
-                           "nome": i.get("name") or ""} for i in itens[:9]]
+                # Um caractere além do que a janela mostra, para ela saber pôr a reticência.
+                opcoes = [{"usuario": ((i.get("login") or {}).get("username") or "")[:81],
+                           "nome": (i.get("name") or "")[:61]} for i in itens[:MAX_OPCOES]]
                 pid, fila = self.abrir_janela("confirmar", {"host": host, "para": para, "opcoes": opcoes})
                 try:
                     r = self.esperar(pid, fila)

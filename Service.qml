@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import Quickshell.Wayland
@@ -48,9 +49,11 @@ Item {
   readonly property bool comCampo: modo === "senha-mestra" || modo === "novo-login" || modo === "sudo"
   readonly property bool ocultar: modo === "senha-mestra" || modo === "sudo" || (modo === "novo-login" && etapa === 1)
 
-  // Lista de contas: uma linha por opção, todas à vista.
+  // Lista de contas: até 9 linhas à vista (menos em tela baixa); o resto, com a barra de rolagem.
+  readonly property int maxOpcoes: 200
   readonly property int linhaAltura: Math.max(Style.space(34), Math.round(fieldHeight * 0.8))
-  readonly property int areaAltura: comLista && opcoes.length > 1 ? opcoes.length * linhaAltura : fieldHeight
+  readonly property int linhasVisiveis: Math.max(3, Math.min(9, Math.floor(panel.height * 0.6 / linhaAltura)))
+  readonly property int areaAltura: comLista && opcoes.length > 1 ? Math.min(opcoes.length, linhasVisiveis) * linhaAltura : fieldHeight
   readonly property int cardWidth: Math.min(Style.space(460), Math.max(Style.space(300), panel.width - Style.gapsOut * 2))
 
   ShellIpc {
@@ -85,13 +88,14 @@ Item {
     var sessao = curto(p.sessao, 90).replace(/[\u0000-\u001f\u007f]/g, "")
     var opcoes = []
     if (Array.isArray(p.opcoes)) {
-      for (var i = 0; i < Math.min(p.opcoes.length, 9); i++)
+      for (var i = 0; i < Math.min(p.opcoes.length, maxOpcoes); i++)
         opcoes.push({ usuario: curto(p.opcoes[i].usuario, 80), nome: curto(p.opcoes[i].nome, 60) })
     }
     if ((p.modo === "confirmar" || p.modo === "escolher") && opcoes.length === 0) return "erro: sem opções"
     limpar()
     pedido = { id: String(p.id), nonce: String(p.nonce), modo: p.modo, host: String(p.host), para: para, sessao: sessao, comando: curto(p.comando, 160), opcoes: opcoes }
     Qt.callLater(refocus)
+    lista.contentY = 0
     return "ok"
   }
 
@@ -122,6 +126,12 @@ Item {
   function confirmar() {
     if (!pedido || enviado || errorFlash) return
     if (comLista) {
+      // Rolada para longe, a opção marcada volta à vista antes de valer: ninguém confirma sem ver.
+      var topo = escolha * linhaAltura
+      if (lista.rolavel && (topo + linhaAltura <= lista.contentY || topo >= lista.contentY + lista.height)) {
+        lista.mostrar(escolha)
+        return
+      }
       enviar({ acao: "ok", opcao: escolha })
       limpar()
     } else if (modo === "sudo") {
@@ -388,48 +398,84 @@ Item {
             width: parent.width - Style.space(38)
             height: root.areaAltura
 
-            Column {
-              anchors.left: parent.left
-              anchors.right: parent.right
-              anchors.top: parent.top
+            Flickable {
+              id: lista
+              readonly property bool rolavel: contentHeight > height
+              anchors.fill: parent
               visible: root.comLista
+              clip: true
+              boundsBehavior: Flickable.StopAtBounds
+              interactive: rolavel
+              contentWidth: width
+              contentHeight: root.opcoes.length > 1 ? root.opcoes.length * root.linhaAltura : height
 
-              Repeater {
-                model: root.comLista ? root.opcoes.length : 0
+              // Rola só o necessário para a linha i aparecer inteira.
+              function mostrar(i) {
+                if (!rolavel) return
+                cancelFlick()
+                var topo = i * root.linhaAltura
+                if (topo < contentY) contentY = topo
+                else if (topo + root.linhaAltura > contentY + height) contentY = topo + root.linhaAltura - height
+              }
 
-                Rectangle {
-                  id: linha
-                  required property int index
-                  readonly property bool atual: index === root.escolha
-                  width: parent.width
-                  height: root.opcoes.length > 1 ? root.linhaAltura : root.fieldHeight
-                  radius: root.cornerRadius
-                  color: atual && root.opcoes.length > 1 ? Util.alpha(root.accent, 0.2)
-                         : (linhaMouse.containsMouse ? Util.alpha(root.foreground, 0.07) : "transparent")
-                  border.width: atual && root.opcoes.length > 1 ? 1 : 0
-                  border.color: Util.alpha(root.accent, 0.6)
+              // Setas e Tab levam a lista até a opção marcada.
+              Connections {
+                target: root
+                function onEscolhaChanged() { lista.mostrar(root.escolha) }
+              }
 
-                  Text {
-                    anchors.fill: parent
-                    anchors.leftMargin: root.opcoes.length > 1 ? Style.space(12) : 0
-                    anchors.rightMargin: Style.space(12)
-                    textFormat: Text.PlainText
-                    text: root.opcaoTexto(linha.index)
-                    color: linha.atual ? root.foreground : Util.alpha(root.foreground, 0.7)
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    verticalAlignment: Text.AlignVCenter
-                    elide: Text.ElideMiddle
-                  }
+              // Sempre à vista quando há mais opções do que cabem.
+              ScrollBar.vertical: ScrollBar {
+                id: barra
+                policy: lista.rolavel ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+                width: Style.space(8)
+                padding: 0
+                minimumSize: 0.1
+                background: Rectangle { radius: width / 2; color: Util.alpha(root.foreground, 0.08) }
+                contentItem: Rectangle {
+                  radius: width / 2
+                  color: Util.alpha(root.accent, barra.pressed ? 1 : (barra.hovered ? 0.85 : 0.6))
+                }
+              }
 
-                  MouseArea {
-                    id: linhaMouse
-                    anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: {
-                      root.escolha = linha.index
-                      root.confirmar()
+              Column {
+                Repeater {
+                  model: root.comLista ? root.opcoes.length : 0
+
+                  Rectangle {
+                    id: linha
+                    required property int index
+                    readonly property bool atual: index === root.escolha
+                    width: lista.width - (lista.rolavel ? barra.width + Style.space(6) : 0)
+                    height: root.opcoes.length > 1 ? root.linhaAltura : root.fieldHeight
+                    radius: root.cornerRadius
+                    color: atual && root.opcoes.length > 1 ? Util.alpha(root.accent, 0.2)
+                           : (linhaMouse.containsMouse ? Util.alpha(root.foreground, 0.07) : "transparent")
+                    border.width: atual && root.opcoes.length > 1 ? 1 : 0
+                    border.color: Util.alpha(root.accent, 0.6)
+
+                    Text {
+                      anchors.fill: parent
+                      anchors.leftMargin: root.opcoes.length > 1 ? Style.space(12) : 0
+                      anchors.rightMargin: Style.space(12)
+                      textFormat: Text.PlainText
+                      text: root.opcaoTexto(linha.index)
+                      color: linha.atual ? root.foreground : Util.alpha(root.foreground, 0.7)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.body
+                      verticalAlignment: Text.AlignVCenter
+                      elide: Text.ElideMiddle
+                    }
+
+                    MouseArea {
+                      id: linhaMouse
+                      anchors.fill: parent
+                      hoverEnabled: true
+                      cursorShape: Qt.PointingHandCursor
+                      onClicked: {
+                        root.escolha = linha.index
+                        root.confirmar()
+                      }
                     }
                   }
                 }
