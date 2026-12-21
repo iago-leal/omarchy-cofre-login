@@ -2,6 +2,8 @@
   "unlock.title": "Unlock Bitwarden",
   "unlock.subtitle": "to fill a login on %1",
   "unlock.placeholder": "Master password",
+  "confirm.saved": "saved for",
+  "confirm.other": "DIFFERENT address:",
   "confirm.title": "Fill login on %1?",
   "confirm.hint": "Enter fills · Esc declines",
   "confirm.hintMany": "↑↓ choose · Enter fills · Esc declines",

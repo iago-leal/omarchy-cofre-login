@@ -31,6 +31,7 @@ para páginas sem CSP restritiva, mas o trecho padrão não o usa.
 Nada aqui imprime ou registra usuário, senha, TOTP, senha mestra ou sessão.
 """
 import base64
+import ctypes
 import http.server
 import json
 import os
@@ -59,15 +60,6 @@ ESPERA_UI = 180           # quanto tempo a janela espera resposta
 MAX_OPCOES = 200  # a janela rola; o teto só mantém o pedido dentro do limite de um argumento (128 KB)
 TENTATIVAS_SENHA = 3
 
-# Sufixos de dois níveis comuns, para achar o domínio-base (kaggle.com, gov.br, bbc.co.uk).
-SUFIXOS_2 = {
-    "com.br", "net.br", "org.br", "gov.br", "edu.br", "app.br", "dev.br", "art.br", "blog.br",
-    "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "co.jp", "co.nz",
-    "com.ar", "com.mx", "com.pt", "co.in", "com.cn", "github.io", "gitlab.io", "pages.dev",
-    "vercel.app", "netlify.app", "herokuapp.com", "web.app", "firebaseapp.com",
-}
-
-
 def log(msg):
     # Só eventos, nunca valores. O journal do systemd guarda isto.
     print(msg, file=sys.stderr, flush=True)
@@ -89,26 +81,77 @@ def origem_de(url):
     return f"{p.scheme}://{host}{porta}", host
 
 
-def dominio_base(host):
-    partes = host.split(".")
-    if len(partes) >= 3 and ".".join(partes[-2:]) in SUFIXOS_2:
-        return ".".join(partes[-3:])
-    return ".".join(partes[-2:])
-
-
-def uri_bate(host_pagina, uri):
-    uri = (uri or "").strip()
-    if not uri:
-        return False
-    if "://" not in uri:
-        uri = "https://" + uri
+def _lista_de_sufixos():
+    """A Public Suffix List, pela libpsl do sistema (o curl depende dela). Ela sabe onde acaba o domínio de
+    um dono e começa o de outro: ana.github.io e bia.github.io são de pessoas diferentes."""
     try:
-        h = (urllib.parse.urlsplit(uri).hostname or "").lower().rstrip(".")
+        psl = ctypes.CDLL("libpsl.so.5")
+        psl.psl_latest.restype = ctypes.c_void_p
+        psl.psl_latest.argtypes = [ctypes.c_char_p]
+        psl.psl_registrable_domain.restype = ctypes.c_char_p
+        psl.psl_registrable_domain.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lista = psl.psl_latest(None)
+    except (OSError, AttributeError):
+        lista = None
+    if not lista:
+        log("sem a lista pública de domínios (libpsl): só ofereço logins do endereço exato")
+        return lambda host: None
+    return lambda host: psl.psl_registrable_domain(lista, host.encode("ascii", "ignore"))
+
+
+_registravel = None
+
+
+def dominio_base(host):
+    """O domínio de quem é dono deste endereço. Na dúvida (IP, nome sem ponto, sufixo público, lista
+    ausente), é o próprio endereço: só vale igual."""
+    global _registravel
+    if re.fullmatch(r"[0-9.]+", host):
+        return host
+    if _registravel is None:
+        _registravel = _lista_de_sufixos()
+    base = _registravel(host)
+    return base.decode() if base else host
+
+
+EXATO, VIZINHO = 2, 1  # o item é deste endereço, ou de outro do mesmo dono
+
+
+def cita_dominio(regra, dominio):
+    """A expressão traz este domínio inteiro? «a.com» não está em «banana.com»."""
+    return bool(re.search(r"(?<![a-z0-9-])" + re.escape(dominio) + r"(?![a-z0-9.-])", regra.replace("\\", "").lower()))
+
+
+def endereco_bate(url, guardado):
+    """Compara a página com um endereço do item, na regra marcada nele (o `match` do Bitwarden).
+    Devolve (EXATO, VIZINHO ou 0, host guardado)."""
+    uri, regra = str(guardado.get("uri") or "").strip(), guardado.get("match")
+    pagina = urllib.parse.urlsplit(url.strip())
+    host = (pagina.hostname or "").lower().rstrip(".")
+    if not uri or not host or regra == 5:  # 5: nunca
+        return 0, ""
+    if regra == 4:  # expressão regular: quem a escreveu quis este endereço, desde que cite o domínio
+        try:
+            bate = cita_dominio(uri, dominio_base(host)) and re.search(uri[:500], url.strip(), re.I)
+        except re.error:
+            bate = None
+        return (EXATO, host) if bate else (0, "")
+    try:
+        u = urllib.parse.urlsplit(uri if "://" in uri else "https://" + uri)
+        h, portas = (u.hostname or "").lower().rstrip("."), [x.port or {"https": 443, "http": 80}.get(x.scheme) for x in (u, pagina)]
     except ValueError:
-        return False
-    if not h:
-        return False
-    return h == host_pagina or dominio_base(h) == dominio_base(host_pagina)
+        return 0, ""
+    if not h or u.scheme not in ("https", "http"):
+        return 0, ""
+    if regra in (1, 2, 3):  # servidor, começa com, exato
+        certo = h == host and (portas[0] == portas[1] if regra == 1 else
+                               url.strip().startswith(uri) if regra == 2 else url.strip() == uri)
+        return (EXATO, h) if certo else (0, "")
+    # Item salvo para uma porta certa, como nas:5000, é de outro programa se a página está em outra.
+    porta, da_pagina = (None if x.port in (80, 443) else x.port for x in (u, pagina))
+    if h == host and porta in (None, da_pagina):
+        return EXATO, h
+    return (VIZINHO, f"{h}:{porta}" if porta else h) if dominio_base(h) == dominio_base(host) else (0, "")
 
 
 # ---------------------------------------------------------------- estado do daemon
@@ -267,13 +310,13 @@ class Cofre:
             if it.get("type") != 1:
                 continue
             login = it.get("login") or {}
-            uris = [u.get("uri") for u in (login.get("uris") or [])]
-            if not any(uri_bate(host, u) for u in uris):
+            it["_guardado"] = max((endereco_bate(url, u) for u in (login.get("uris") or [])), default=(0, ""), key=lambda g: g[0])
+            if not it["_guardado"][0]:
                 continue
             if not (login.get("username") or login.get("password")):
                 continue
             bons.append(it)
-        return bons
+        return sorted(bons, key=lambda i: -i["_guardado"][0])  # as contas deste endereço vêm primeiro
 
     @staticmethod
     def limpar_para(para, host):
@@ -343,7 +386,8 @@ class Cofre:
             if escolhido is None and itens:
                 # Um caractere além do que a janela mostra, para ela saber pôr a reticência.
                 opcoes = [{"usuario": ((i.get("login") or {}).get("username") or "")[:81],
-                           "nome": (i.get("name") or "")[:61]} for i in itens[:MAX_OPCOES]]
+                           "nome": (i.get("name") or "")[:61],
+                           "guardado": i["_guardado"][1], "outro": i["_guardado"][0] != EXATO} for i in itens[:MAX_OPCOES]]
                 pid, fila = self.abrir_janela("confirmar", {"host": host, "para": para, "opcoes": opcoes})
                 try:
                     r = self.esperar(pid, fila)
@@ -433,6 +477,66 @@ class Cofre:
 COFRE = Cofre()
 
 
+# ---------------------------------------------------------------- limites dos dois servidores
+
+PRAZO_LEITURA = 5         # segundos para o pedido chegar inteiro, contados da ligação
+PRAZO_ESCRITA = 10        # para quem pediu receber a resposta
+MAX_LENDO = 16            # ligações que ainda não disseram o que querem
+MAX_ATENDENDO = 32        # pedidos já lidos, em andamento
+MAX_ESPERANDO = 8         # destes, os que esperam uma pessoa; sobra lugar para a resposta dela
+
+
+class ComLimites(socketserver.ThreadingMixIn):
+    """Uma ligação por thread, com teto e prazo. Ligação parada cai em PRAZO_LEITURA segundos, mesmo que
+    mande um byte de cada vez. Com o lugar cheio delas, sai a mais antiga: quem abre ligações e não diz
+    nada não impede o próximo pedido de verdade, que chega inteiro logo ao ligar."""
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *a, **k):
+        self.trava_ligacoes, self.lendo, self.atendendo = threading.Lock(), {}, set()
+        super().__init__(*a, **k)
+
+    def process_request(self, ligacao, endereco):
+        with self.trava_ligacoes:
+            if len(self.lendo) >= MAX_LENDO:
+                self._cortar(next(iter(self.lendo)))        # o dicionário guarda a ordem de chegada
+            self.lendo[ligacao] = time.monotonic() + PRAZO_LEITURA
+        super().process_request(ligacao, endereco)
+
+    def _cortar(self, ligacao):
+        """A thread que lê acorda com o fim da ligação e termina sozinha."""
+        self.lendo.pop(ligacao, None)
+        try:
+            ligacao.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+
+    def service_actions(self):  # o serve_forever chama a cada volta, pelo menos duas vezes por segundo
+        agora = time.monotonic()
+        with self.trava_ligacoes:
+            for ligacao in [x for x, prazo in self.lendo.items() if prazo < agora]:
+                self._cortar(ligacao)
+
+    def pedido_lido(self, ligacao):
+        """O pedido chegou inteiro. False: foi cortado, ou há pedidos demais em andamento."""
+        with self.trava_ligacoes:
+            if self.lendo.pop(ligacao, None) is None or len(self.atendendo) >= MAX_ATENDENDO:
+                return False
+            self.atendendo.add(ligacao)
+        ligacao.settimeout(PRAZO_ESCRITA)
+        return True
+
+    def shutdown_request(self, ligacao):  # o fim de toda ligação, com ou sem erro, passa aqui
+        with self.trava_ligacoes:
+            self.lendo.pop(ligacao, None)
+            self.atendendo.discard(ligacao)
+        super().shutdown_request(ligacao)
+
+    def handle_error(self, ligacao, endereco):  # o padrão imprime a pilha inteira; aqui, só o nome do erro
+        log(f"ligação terminou com erro: {type(sys.exc_info()[1]).__name__}")
+
+
 # ---------------------------------------------------------------- HTTP só em 127.0.0.1
 
 class Http(http.server.BaseHTTPRequestHandler):
@@ -462,6 +566,11 @@ class Http(http.server.BaseHTTPRequestHandler):
         if dados:
             self.wfile.write(dados)
 
+    def _chegou(self):
+        """Pedido inteiro e com lugar para atender? Senão, a ligação só fecha."""
+        self.close_connection = True
+        return self.server.pedido_lido(self.connection)
+
     def _freio(self):
         agora = time.time()
         COFRE.erros_http = [t for t in COFRE.erros_http if agora - t < 60] + [agora]
@@ -469,6 +578,8 @@ class Http(http.server.BaseHTTPRequestHandler):
             time.sleep(2)
 
     def do_OPTIONS(self):
+        if not self._chegou():
+            return
         origem = self.headers.get("Origin", "")
         if not self._host_ok() or self.path != "/v1/credenciais" or not COFRE.origem_ativa(origem):
             self._freio()
@@ -497,10 +608,15 @@ class Http(http.server.BaseHTTPRequestHandler):
             tam = -1
         if (not self._host_ok() or self.path != "/v1/credenciais" or not origem
                 or tipo != "application/json" or not 0 < tam <= 1024):
-            self._freio()
-            return self._responder(403)
+            if self._chegou():
+                self._freio()
+                self._responder(403)
+            return
+        corpo = self.rfile.read(tam)
+        if not self._chegou():
+            return
         try:
-            codigo = json.loads(self.rfile.read(tam)).get("codigo")
+            codigo = json.loads(corpo).get("codigo")
         except (ValueError, AttributeError):
             codigo = None
         cred = COFRE.resgatar(codigo, origem) if isinstance(codigo, str) else None
@@ -515,6 +631,8 @@ class Http(http.server.BaseHTTPRequestHandler):
         # Caminho para páginas cuja CSP barra fetch a 127.0.0.1: o trecho abre esta URL numa
         # pop-up, que entrega as credenciais por postMessage só à origem presa ao código
         # (quem garante o destino é o navegador) e se fecha.
+        if not self._chegou():
+            return
         url = urllib.parse.urlsplit(self.path)
         if not self._host_ok() or url.path != "/v1/janela":
             return self._negar()
@@ -560,11 +678,14 @@ class Http(http.server.BaseHTTPRequestHandler):
         self._freio()
         self._responder(404)
 
-    do_PUT = do_DELETE = do_PATCH = do_HEAD = _negar
+    def _outro(self):
+        if self._chegou():
+            self._negar()
+
+    do_PUT = do_DELETE = do_PATCH = do_HEAD = _outro
 
 
-class HttpServidor(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+class HttpServidor(ComLimites, http.server.HTTPServer):
     allow_reuse_address = True
 
 
@@ -696,6 +817,10 @@ def sudo_acima(pid):
     return None
 
 
+ESPERAM_PESSOA = ("pedir", "escolher", "sudo")
+ESPERAM = threading.BoundedSemaphore(MAX_ESPERANDO)
+
+
 class Controle(socketserver.StreamRequestHandler):
     def handle(self):
         pid, uid = credenciais_do_par(self.connection)
@@ -703,9 +828,28 @@ class Controle(socketserver.StreamRequestHandler):
             return
         try:
             msg = json.loads(self.rfile.readline(65536))
-        except ValueError:
+            cmd = msg.get("cmd")
+        except (ValueError, AttributeError, OSError):
             return
-        cmd = msg.get("cmd")
+        if not self.server.pedido_lido(self.connection):
+            return
+        if cmd not in ESPERAM_PESSOA:
+            return self.atender(msg, cmd, pid)
+        if not ESPERAM.acquire(blocking=False):
+            log("pedidos demais à espera: recusei mais um")
+            return self.devolver({"ok": False, "erro": "há pedidos demais à espera de resposta; tente de novo daqui a pouco"})
+        try:
+            self.atender(msg, cmd, pid)
+        finally:
+            ESPERAM.release()
+
+    def devolver(self, out):
+        try:
+            self.wfile.write((json.dumps(out) + "\n").encode())
+        except OSError:                                     # quem pediu já foi, ou não lê
+            pass
+
+    def atender(self, msg, cmd, pid):
         COFRE.local.sessao = quem_pediu(pid) if cmd in ("pedir", "escolher", "sudo") else ""
         COFRE.local.pid = pid
         try:
@@ -744,14 +888,11 @@ class Controle(socketserver.StreamRequestHandler):
         except Exception as e:  # noqa: BLE001
             log(f"erro interno: {type(e).__name__}")
             out = {"ok": False, "erro": f"erro interno ({type(e).__name__})"}
-        try:
-            self.wfile.write((json.dumps(out) + "\n").encode())
-        except (BrokenPipeError, ConnectionResetError):
-            pass
+        self.devolver(out)
 
 
-class ControleServidor(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
+class ControleServidor(ComLimites, socketserver.UnixStreamServer):
+    pass
 
 
 def servir():

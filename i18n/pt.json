@@ -2,6 +2,8 @@
   "unlock.title": "Desbloquear o Bitwarden",
   "unlock.subtitle": "para preencher login de %1",
   "unlock.placeholder": "Senha mestra",
+  "confirm.saved": "guardado para",
+  "confirm.other": "OUTRO endereço:",
   "confirm.title": "Preencher login de %1?",
   "confirm.hint": "Enter preenche · Esc recusa",
   "confirm.hintMany": "↑↓ escolhe · Enter preenche · Esc recusa",

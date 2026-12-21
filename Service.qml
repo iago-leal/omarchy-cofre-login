@@ -51,9 +51,11 @@ Item {
 
   // Lista de contas: até 9 linhas à vista (menos em tela baixa); o resto, com a barra de rolagem.
   readonly property int maxOpcoes: 200
-  readonly property int linhaAltura: Math.max(Style.space(34), Math.round(fieldHeight * 0.8))
+  // O endereço guardado no item vai sempre numa segunda linha, para a pessoa ver de que site é o login.
+  readonly property bool comGuardado: opcoes.some(function(o) { return !!o.guardado })
+  readonly property int linhaAltura: comGuardado ? Style.space(50) : Math.max(Style.space(34), Math.round(fieldHeight * 0.8))
   readonly property int linhasVisiveis: Math.max(3, Math.min(9, Math.floor(panel.height * 0.6 / linhaAltura)))
-  readonly property int areaAltura: comLista && opcoes.length > 1 ? Math.min(opcoes.length, linhasVisiveis) * linhaAltura : fieldHeight
+  readonly property int areaAltura: comLista && opcoes.length > 1 ? Math.min(opcoes.length, linhasVisiveis) * linhaAltura : (comGuardado ? linhaAltura : fieldHeight)
   readonly property int cardWidth: Math.min(Style.space(460), Math.max(Style.space(300), panel.width - Style.gapsOut * 2))
 
   ShellIpc {
@@ -89,9 +91,12 @@ Item {
     var opcoes = []
     if (Array.isArray(p.opcoes)) {
       for (var i = 0; i < Math.min(p.opcoes.length, maxOpcoes); i++)
-        opcoes.push({ usuario: curto(p.opcoes[i].usuario, 80), nome: curto(p.opcoes[i].nome, 60) })
+        opcoes.push({ usuario: curto(p.opcoes[i].usuario, 80), nome: curto(p.opcoes[i].nome, 60),
+                      guardado: /^[a-z0-9.-]{1,253}(:[0-9]{1,5})?$/.test(String(p.opcoes[i].guardado || "")) ? String(p.opcoes[i].guardado) : "",
+                      outro: p.opcoes[i].outro !== false })
     }
     if ((p.modo === "confirmar" || p.modo === "escolher") && opcoes.length === 0) return "erro: sem opções"
+    if (p.modo === "confirmar" && opcoes.some(function(o) { return o.guardado === "" })) return "erro: sem endereço guardado"
     limpar()
     pedido = { id: String(p.id), nonce: String(p.nonce), modo: p.modo, host: String(p.host), para: para, sessao: sessao, comando: curto(p.comando, 160), opcoes: opcoes }
     Qt.callLater(refocus)
@@ -384,7 +389,7 @@ Item {
 
           Text {
             width: Style.space(26)
-            height: root.comLista && root.opcoes.length > 1 ? root.linhaAltura : root.fieldHeight
+            height: root.comLista && (root.opcoes.length > 1 || root.comGuardado) ? root.linhaAltura : root.fieldHeight
             textFormat: Text.PlainText
             text: root.modo === "sudo" ? "" : root.modo === "confirmar" ? "" : root.modo === "escolher" ? "" : (root.modo === "novo-login" ? "" : "")
             color: root.errorFlash ? Commons.Color.polkit.textError : root.accent
@@ -446,8 +451,10 @@ Item {
                     id: linha
                     required property int index
                     readonly property bool atual: index === root.escolha
+                    readonly property string guardado: root.opcoes[index] ? root.opcoes[index].guardado : ""
+                    readonly property bool outro: guardado !== "" && root.opcoes[index].outro
                     width: lista.width - (lista.rolavel ? barra.width + Style.space(6) : 0)
-                    height: root.opcoes.length > 1 ? root.linhaAltura : root.fieldHeight
+                    height: root.opcoes.length > 1 || root.comGuardado ? root.linhaAltura : root.fieldHeight
                     radius: root.cornerRadius
                     color: atual && root.opcoes.length > 1 ? Util.alpha(root.accent, 0.2)
                            : (linhaMouse.containsMouse ? Util.alpha(root.foreground, 0.07) : "transparent")
@@ -458,6 +465,7 @@ Item {
                       anchors.fill: parent
                       anchors.leftMargin: root.opcoes.length > 1 ? Style.space(12) : 0
                       anchors.rightMargin: Style.space(12)
+                      anchors.bottomMargin: linha.guardado !== "" ? parent.height * 0.42 : 0
                       textFormat: Text.PlainText
                       text: root.opcaoTexto(linha.index)
                       color: linha.atual ? root.foreground : Util.alpha(root.foreground, 0.7)
@@ -465,6 +473,38 @@ Item {
                       font.pixelSize: Style.font.body
                       verticalAlignment: Text.AlignVCenter
                       elide: Text.ElideMiddle
+                    }
+
+                    // O rótulo nunca é cortado. O endereço comprido perde o começo: o domínio, no fim, é o que importa.
+                    Item {
+                      anchors.fill: parent
+                      anchors.leftMargin: root.opcoes.length > 1 ? Style.space(12) : 0
+                      anchors.rightMargin: Style.space(12)
+                      anchors.topMargin: parent.height * 0.42
+                      visible: linha.guardado !== ""
+
+                      Text {
+                        id: rotuloGuardado
+                        height: parent.height
+                        textFormat: Text.PlainText
+                        text: strings.t(linha.outro ? "confirm.other" : "confirm.saved") + " "
+                        color: linha.outro ? root.accent : Util.alpha(root.foreground, 0.7)
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        verticalAlignment: Text.AlignVCenter
+                      }
+
+                      Text {
+                        anchors.left: rotuloGuardado.right
+                        anchors.right: parent.right
+                        height: parent.height
+                        textFormat: Text.PlainText
+                        text: linha.guardado
+                        color: rotuloGuardado.color
+                        font: rotuloGuardado.font
+                        verticalAlignment: Text.AlignVCenter
+                        elide: Text.ElideLeft
+                      }
                     }
 
                     MouseArea {

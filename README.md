@@ -16,7 +16,13 @@ a status like `filled: username, password`.
 - **`bin/cofre-login servir`** — daemon (Python stdlib only), run by systemd.
   - Talks to the Bitwarden CLI; the session key lives only in memory and auto-locks after 30 min idle.
   - HTTP on `127.0.0.1:47321` only, Host-header check (DNS rebinding), Private Network Access preflight.
-  - One-time codes: 60 s, single use, bound to the page origin, which must match the item's URI.
+  - One-time codes: 60 s, single use, bound to the page origin.
+  - A login is offered only on its own address or another one of the same registrable domain, per the
+    Public Suffix List (`libpsl`, which curl already needs): `alice.github.io` and `bob.github.io` are strangers.
+    Without the library, only the same address. Bitwarden's per-URI match setting is respected.
+  - The dialog always shows the address each login was saved for, and marks it when it differs from the page's.
+  - Both servers drop a client that has not sent its request within 5 s, and cap open connections,
+    running requests and requests waiting for the user.
   - Unix control socket (mode 600, `SO_PEERCRED`); dialog answers are accepted only from the shell process, with a per-dialog nonce.
 - **`Service.qml`** — the dialog (master password, confirm fill, pick an account / 2FA method / SSO
   account, save a new login, sudo password). Shows the requesting session: walks the process tree
@@ -70,6 +76,10 @@ cofre-login estado | travar
 3. Run the printed snippet unchanged in the page; read `window.__cofreLogin` ~2 s later.
 
 Agents must never read field values (`.value`, accessibility tree) or redeem the code outside the page.
+
+## Tests
+
+`python3 tests/test_review.py` — made-up data, a fake `bw`, a private runtime directory.
 
 ## Limitations
 
